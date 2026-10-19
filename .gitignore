@@ -10,8 +10,8 @@ __pycache__/
 
 # Captures and media
 captures/*
-!captures/list
 !captures/list.example
+
 *.ts
 *.mp4
 *.m4s

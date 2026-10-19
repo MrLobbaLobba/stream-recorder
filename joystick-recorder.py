@@ -160,15 +160,38 @@ async def getChannelData(username):
             stream_title = f"{username} Live Stream"
             is_live = False
 
+            # Search for structured channel object in Nuxt 3 data
             for item in data:
-                if isinstance(item, str):
-                    if ("live.joystick.tv" in item or "playbackhost" in item) and not playback_url:
-                        playback_url = item
-                        is_live = True
-                    elif "images.joystick.tv" in item and not avatar_url:
-                        avatar_url = item
+                if isinstance(item, dict) and 'playback_url' in item and 'live_at' in item:
+                    live_at_ref = item.get('live_at')
+                    live_at = data[live_at_ref] if isinstance(live_at_ref, int) and live_at_ref < len(data) else live_at_ref
+                    pb_ref = item.get('playback_url')
+                    playback_url = data[pb_ref] if isinstance(pb_ref, int) and pb_ref < len(data) else pb_ref
+
+                    title_ref = item.get('stream_title')
+                    if title_ref is not None:
+                        t = data[title_ref] if isinstance(title_ref, int) and title_ref < len(data) else title_ref
+                        if t:
+                            stream_title = str(t)
+
+                    thumb_ref = item.get('thumb_url') or item.get('online_photo_url') or item.get('offline_photo_url')
+                    if thumb_ref is not None:
+                        avatar_url = data[thumb_ref] if isinstance(thumb_ref, int) and thumb_ref < len(data) else thumb_ref
+
+                    is_live = (live_at is not None)
+                    break
+
+            # Fallback to string scanning if channel dict was not found
+            if playback_url is None:
+                for item in data:
+                    if isinstance(item, str):
+                        if ("live.joystick.tv" in item or "playbackhost" in item) and not playback_url:
+                            playback_url = item
+                        elif "images.joystick.tv" in item and not avatar_url:
+                            avatar_url = item
 
             if is_live and playback_url:
+
                 jwt_token = getattr(config, "joystick_api_key", "").strip().replace("Bearer ", "")
                 token_rejected = False
                 # Probe the edge server to verify the stream is truly active (404 = stream ended/offline)

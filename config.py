@@ -6,9 +6,10 @@ from dotenv import load_dotenv
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(BASE_DIR, ".env"))
 
-mt = True # Allows the generation of a contact sheet of thumbnails of the VOD if set to True
-upload = True # Allows the usage of rclone to push the VODs to a remote if set to True
-ffmpeg_convert = True # If True, uses ffmpeg to convert. If False, renames the .ts file to .mp4 (quicker). 
+mt = os.getenv('ENABLE_CONTACT_SHEET', 'false').lower() in ('true', '1', 'yes')
+upload = os.getenv('ENABLE_RCLONE_UPLOAD', 'false').lower() in ('true', '1', 'yes')
+ffmpeg_convert = os.getenv('FFMPEG_CONVERT', 'true').lower() in ('true', '1', 'yes')
+
 
 # Define a named tuple for Webhooks
 Webhooks = namedtuple('Webhooks', ['enabled', 'live_webhook', 'info_webhook', 'webhook_mention'])
@@ -20,13 +21,12 @@ webhooks = Webhooks(
 )
 
 # Fansly configuration
-fansly_token = os.getenv('FANSLY_TOKEN', 'your_auth_token_here')
+fansly_token = os.getenv('FANSLY_TOKEN', '').strip()
 
 headers = {
         'authority': 'apiv3.fansly.com',
         'accept': 'application/json, text/plain, */*',
         'accept-language': 'en;q=0.8,en-US;q=0.7',
-        'authorization': fansly_token,
         'origin': 'https://fansly.com',
         'referer': 'https://fansly.com/',
         'sec-ch-ua': '"Not.A/Brand";v="8", "Chromium";v="114", "Google Chrome";v="114"',
@@ -37,6 +37,10 @@ headers = {
         'sec-fetch-site': 'same-site',
         'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36',
 }
+
+if fansly_token and fansly_token != 'your_auth_token_here':
+    headers['authorization'] = fansly_token
+
 
 # --- Joystick.tv Settings ---
 joystick_check_timeout = int(os.getenv('JOYSTICK_CHECK_TIMEOUT', '120'))

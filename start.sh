@@ -29,8 +29,12 @@ fi
 
 # Check if tmux is installed
 if command -v tmux >/dev/null 2>&1; then
-  tmux new-session -d -s "$session_name" "$PYTHON_BIN -u $script $username"
-  echo "[info] Iniciado $platform recorder para $username en sesión tmux: $session_name"
+  if tmux has-session -t "$session_name" 2>/dev/null; then
+    echo "[info] La sesión tmux '$session_name' ya está activa."
+  else
+    tmux new-session -d -s "$session_name" "$PYTHON_BIN -u $script $username"
+    echo "[info] Iniciado $platform recorder para $username en sesión tmux: $session_name"
+  fi
   echo "[info] Para ver el progreso: tmux attach -t $session_name"
 else
   echo "[warning] 'tmux' no está instalado en el sistema."
