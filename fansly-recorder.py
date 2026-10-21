@@ -381,11 +381,13 @@ async def Start():
     )
 
     user_Data = None
+    retry_delay = 5
     while user_Data is None and not SHUTDOWN_REQUESTED:
         user_Data = await getAccountData(account_url)
         if not user_Data:
-            print(f"[warning] Could not retrieve account data for {username}, retrying in {checkTimeout}s...")
-            await asyncio.sleep(checkTimeout)
+            print(f"[warning] Could not retrieve account data for {username}, retrying in {retry_delay}s...")
+            await asyncio.sleep(retry_delay)
+            retry_delay = min(retry_delay * 2, checkTimeout)
 
     if not user_Data or SHUTDOWN_REQUESTED:
         return
