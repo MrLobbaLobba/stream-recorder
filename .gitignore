@@ -8,9 +8,11 @@ __pycache__/
 *.pyc
 *.pyo
 
-# Captures and media
+# Captures, locks, and media
 captures/*
 !captures/list.example
+*.lock
+*.stop
 
 *.ts
 *.mp4
@@ -20,6 +22,7 @@ captures/*
 !assets/*.png
 
 # Logs
+logs/
 *.log
 
 # Environment files
@@ -28,15 +31,7 @@ captures/*
 .env.*.local
 !.env.example
 
-# mprocs local configuration
-mprocs.local.yaml
-mprocs.local.yml
-mprocs-local.yaml
-mprocs-local.yml
-mprocs*.local.*
-mprocs*.local
-
-# Local backups and scratch
+# Local backups and tooling
 requirements.txt.bak
 fanslymonitor.py
 .gemini/

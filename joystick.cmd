@@ -1,2 +1,2 @@
 @echo off
-py "%~dp0joystick-recorder.py" %*
+python "%~dp0joystick-recorder.py" %*

@@ -1,2 +1,2 @@
 @echo off
-py "%~dp0fansly-recorder.py" %*
+python "%~dp0fansly-recorder.py" %*

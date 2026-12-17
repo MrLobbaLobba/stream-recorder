@@ -3,37 +3,27 @@ from datetime import datetime
 import json
 import os
 import re
-import signal
 import subprocess
 import sys
-import time
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-SHUTDOWN_REQUESTED = False
-
-def handle_shutdown_signal(signum, frame):
-    global SHUTDOWN_REQUESTED
-    print(f"\n[info] Stop signal received ({signum}). Finishing recording and generating MP4 with moov atom...", flush=True)
-    SHUTDOWN_REQUESTED = True
-
-try:
-    signal.signal(signal.SIGINT, handle_shutdown_signal)
-    signal.signal(signal.SIGTERM, handle_shutdown_signal)
-    if hasattr(signal, "SIGBREAK"):
-        signal.signal(signal.SIGBREAK, handle_shutdown_signal)
-except Exception:
-    pass
-
-from discord_webhook import DiscordWebhook, DiscordEmbed
 import config
-
-try:
-    import rclone
-except ImportError:
-    rclone = None
+from recorder_utils import (
+    BoundedSeenSet,
+    CAPTURES_DIR,
+    ShutdownController,
+    StreamerLock,
+    check_disk_space,
+    generate_contact_sheet,
+    mux_tracks_to_mp4,
+    send_discord_live,
+    set_console_title,
+    setup_logger,
+    upload_recording,
+)
 
 try:
     from curl_cffi.requests import AsyncSession as CurlAsyncSession
@@ -41,52 +31,121 @@ try:
 except ImportError:
     CURL_CFFI_AVAILABLE = False
 
-
-# Rclone Configuration
-rcloneConfig = getattr(config, "rcloneConfig", """
+RCLONE_CONFIG = getattr(
+    config,
+    "rcloneConfig",
+    """
 [remote]
 type = REPLACE
 scope = ALL
 token = THIS
-""")
-rcloneRemotePath = getattr(config, "rcloneRemotePath", "remote:JoystickVODS/")
-checkTimeout = getattr(config, "joystick_check_timeout", 120)
+""",
+)
+RCLONE_REMOTE_PATH = getattr(config, "rcloneRemotePath", "remote:JoystickVODS/")
+
+
+async def sleep_interruptible(seconds, shutdown):
+    """Sleep up to `seconds`, waking early if shutdown is requested."""
+    remaining = seconds
+    while remaining > 0 and not shutdown.requested:
+        step = min(1.0, remaining)
+        await asyncio.sleep(step)
+        remaining -= step
 
 
 def get_request_headers(include_auth=False):
     """Build request headers with User-Agent and Cookie from config."""
-    headers = dict(getattr(config, "joystick_headers", {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:135.0) Gecko/20100101 Firefox/135.0",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-        "Accept-Language": "es-ES,es;q=0.8,en-US;q=0.5,en;q=0.3",
-        "Referer": "https://joystick.tv/",
-    }))
+    config.reload_config()
+    headers = dict(
+        getattr(
+            config,
+            "joystick_headers",
+            {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:135.0) Gecko/20100101 Firefox/135.0",
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+                "Accept-Language": "es-ES,es;q=0.8,en-US;q=0.5,en;q=0.3",
+                "Referer": "https://joystick.tv/",
+            },
+        )
+    )
     headers.pop("origin", None)
     headers.pop("Origin", None)
-    
+
     cookie_str = getattr(config, "joystick_cookie_str", "").strip()
     if cookie_str:
         headers["Cookie"] = cookie_str
-        
+
     api_key = getattr(config, "joystick_api_key", "").strip()
     if api_key and include_auth:
         token = api_key if api_key.lower().startswith("bearer ") else f"Bearer {api_key}"
         headers["Authorization"] = token
-        
+
     return headers
 
 
-JOYSTICK_IMPERSONATE = getattr(config, "joystick_impersonate", "chrome120")
+def parse_master_playlist(playlist_text):
+    """
+    Parse Joystick.tv HLS master playlist to select the highest-bandwidth video track
+    and audio track folder dynamically.
+    Returns (video_folder, video_label, audio_folder).
+    """
+    video_folder = "tracks-v1"
+    video_label = "best"
+    audio_folder = "tracks-a2"
+
+    if not playlist_text:
+        return video_folder, video_label, audio_folder
+
+    # Discover audio track
+    audio_match = re.search(r'#EXT-X-MEDIA:[^\n]*TYPE=AUDIO[^\n]*URI="([^"?]+)', playlist_text)
+    if not audio_match:
+        audio_match = re.search(r'URI="([^"?]+)', playlist_text)
+    if audio_match:
+        uri_parts = audio_match.group(1).strip().split("/")
+        if len(uri_parts) >= 2 and uri_parts[0]:
+            audio_folder = uri_parts[0]
+
+    # Discover best video track by highest BANDWIDTH
+    best_bw = -1
+    lines = [ln.strip() for ln in playlist_text.splitlines()]
+    for idx, line in enumerate(lines):
+        if line.startswith("#EXT-X-STREAM-INF:"):
+            bw_match = re.search(r"BANDWIDTH=(\d+)", line)
+            res_match = re.search(r"RESOLUTION=(\d+x\d+)", line)
+            bw = int(bw_match.group(1)) if bw_match else 0
+            # Next non-empty, non-comment line is the variant playlist URI
+            uri_line = ""
+            for j in range(idx + 1, len(lines)):
+                if lines[j] and not lines[j].startswith("#"):
+                    uri_line = lines[j]
+                    break
+            if uri_line and bw >= best_bw:
+                clean_uri = uri_line.split("?")[0]
+                parts = clean_uri.split("/")
+                if len(parts) >= 2 and parts[0]:
+                    best_bw = bw
+                    video_folder = parts[0]
+                    if res_match:
+                        height = res_match.group(1).split("x")[-1]
+                        video_label = f"{height}p"
+                    else:
+                        video_label = video_folder
+
+    return video_folder, video_label, audio_folder
 
 
-async def fetch_page(url, cookie_mode="full"):
+async def fetch_page(url, cookie_mode="full", logger=None):
     """Fetch URL using curl_cffi or aiohttp with cookie modes: 'full', 'cf_only', 'none'."""
     headers = get_request_headers(include_auth=False)
     if "Cookie" in headers:
         if cookie_mode == "none":
             del headers["Cookie"]
         elif cookie_mode == "cf_only":
-            cf_cookies = [c.strip() for c in headers["Cookie"].split(";") if any(k in c for k in ("cf_clearance", "__cf_bm"))]
+            cf_cookies = [
+                c.strip()
+                for c in headers["Cookie"].split(";")
+                if any(k in c for k in ("cf_clearance", "__cf_bm"))
+            ]
             if cf_cookies:
                 headers["Cookie"] = "; ".join(cf_cookies)
             else:
@@ -103,8 +162,8 @@ async def fetch_page(url, cookie_mode="full"):
                 continue
         return None, 500
 
-    # Fallback to aiohttp if curl_cffi not installed
     import aiohttp
+
     try:
         async with aiohttp.ClientSession(headers=headers) as session:
             async with session.get(url, timeout=aiohttp.ClientTimeout(total=20)) as resp:
@@ -112,45 +171,43 @@ async def fetch_page(url, cookie_mode="full"):
                     return await resp.text(), resp.status
                 return None, resp.status
     except Exception as e:
-        print(f"[debug] aiohttp error for {url}: {e}")
+        if logger:
+            logger.debug(f"aiohttp error for {url}: {e}")
         return None, 500
 
 
-async def getChannelData(username):
+async def get_channel_data(username, logger):
     """Retrieve channel info and live status from Joystick.tv."""
     channel_urls = [
         f"https://joystick.tv/u/{username}",
-        f"https://joystick.tv/{username}"
+        f"https://joystick.tv/{username}",
     ]
 
     html_text = None
     last_status = 404
     cookie_fallback = False
+
     for url in channel_urls:
-        html_text, last_status = await fetch_page(url, cookie_mode="full")
+        html_text, last_status = await fetch_page(url, cookie_mode="full", logger=logger)
         if html_text and last_status == 200:
             break
-        # Fallback 1: Try with cf_clearance only (drops broken user session while bypassing Cloudflare)
         if last_status in (403, 404):
+            config.reload_config(force=True)
             cookie_fallback = True
-            html_cf, status_cf = await fetch_page(url, cookie_mode="cf_only")
+            html_cf, status_cf = await fetch_page(url, cookie_mode="cf_only", logger=logger)
             if html_cf and status_cf == 200:
                 html_text, last_status = html_cf, status_cf
                 break
-            # Fallback 2: Try without any cookies
-            html_none, status_none = await fetch_page(url, cookie_mode="none")
+            html_none, status_none = await fetch_page(url, cookie_mode="none", logger=logger)
             if html_none and status_none == 200:
                 html_text, last_status = html_none, status_none
                 break
             last_status = status_cf if status_cf != 200 else status_none
 
     if last_status != 200 or not html_text:
-        err_msg = f"HTTP {last_status}"
-        if last_status in (403, 503):
-            err_msg = f"Cloudflare HTTP {last_status}"
+        err_msg = f"Cloudflare HTTP {last_status}" if last_status in (403, 503) else f"HTTP {last_status}"
         return {"success": False, "is_live": False, "error": err_msg, "cookie_fallback": cookie_fallback}
 
-    # Extract Nuxt 3 data payload
     nuxt_match = re.search(r'<script[^>]*id="__NUXT_DATA__"[^>]*>(.*?)</script>', html_text, re.DOTALL)
     if nuxt_match:
         try:
@@ -160,28 +217,26 @@ async def getChannelData(username):
             stream_title = f"{username} Live Stream"
             is_live = False
 
-            # Search for structured channel object in Nuxt 3 data
             for item in data:
-                if isinstance(item, dict) and 'playback_url' in item and 'live_at' in item:
-                    live_at_ref = item.get('live_at')
+                if isinstance(item, dict) and "playback_url" in item and "live_at" in item:
+                    live_at_ref = item.get("live_at")
                     live_at = data[live_at_ref] if isinstance(live_at_ref, int) and live_at_ref < len(data) else live_at_ref
-                    pb_ref = item.get('playback_url')
+                    pb_ref = item.get("playback_url")
                     playback_url = data[pb_ref] if isinstance(pb_ref, int) and pb_ref < len(data) else pb_ref
 
-                    title_ref = item.get('stream_title')
+                    title_ref = item.get("stream_title")
                     if title_ref is not None:
                         t = data[title_ref] if isinstance(title_ref, int) and title_ref < len(data) else title_ref
                         if t:
                             stream_title = str(t)
 
-                    thumb_ref = item.get('thumb_url') or item.get('online_photo_url') or item.get('offline_photo_url')
+                    thumb_ref = item.get("thumb_url") or item.get("online_photo_url") or item.get("offline_photo_url")
                     if thumb_ref is not None:
                         avatar_url = data[thumb_ref] if isinstance(thumb_ref, int) and thumb_ref < len(data) else thumb_ref
 
-                    is_live = (live_at is not None)
+                    is_live = live_at is not None
                     break
 
-            # Fallback to string scanning if channel dict was not found
             if playback_url is None:
                 for item in data:
                     if isinstance(item, str):
@@ -191,21 +246,27 @@ async def getChannelData(username):
                             avatar_url = item
 
             if is_live and playback_url:
-
                 jwt_token = getattr(config, "joystick_api_key", "").strip().replace("Bearer ", "")
                 token_rejected = False
-                # Probe the edge server to verify the stream is truly active (404 = stream ended/offline)
+
                 if CURL_CFFI_AVAILABLE:
                     try:
-                        probe_url = f"{playback_url}/index.m3u8?token={jwt_token}" if jwt_token else f"{playback_url}/index.m3u8"
-                        async with CurlAsyncSession(impersonate=JOYSTICK_IMPERSONATE) as s:
+                        probe_url = (
+                            f"{playback_url}/index.m3u8?token={jwt_token}"
+                            if jwt_token
+                            else f"{playback_url}/index.m3u8"
+                        )
+                        impersonate = getattr(config, "joystick_impersonate", "chrome120")
+                        async with CurlAsyncSession(impersonate=impersonate) as s:
                             probe = await s.get(probe_url, timeout=6)
                             if probe.status_code == 404:
                                 is_live = False
                             elif probe.status_code == 403:
+                                config.reload_config(force=True)
                                 token_rejected = True
                     except Exception:
                         pass
+
                 return {
                     "success": True,
                     "is_live": is_live,
@@ -221,10 +282,10 @@ async def getChannelData(username):
                         "title": stream_title,
                         "playback_url": playback_url,
                         "jwt_token": jwt_token,
-                    }
+                    },
                 }
         except Exception as e:
-            print(f"[debug] Error parsing __NUXT_DATA__: {e}")
+            logger.debug(f"Error parsing __NUXT_DATA__: {e}")
 
     return {
         "success": True,
@@ -235,30 +296,98 @@ async def getChannelData(username):
             "id": username,
             "avatar_url": "https://joystick.tv/favicon.ico",
         },
-        "stream": None
+        "stream": None,
     }
 
 
-async def fetch_with_retry(session, url, headers=None, retries=5, timeout=12):
-    """Fetch URL with retries and exponential backoff."""
+async def fetch_bytes_with_retry(session, url, headers=None, retries=5, timeout=12, is_curl=True):
+    """Fetch binary/text payload with retries and exponential backoff (supports curl_cffi and aiohttp)."""
     headers = headers or get_request_headers()
     for i in range(retries):
         try:
-            resp = await session.get(url, headers=headers, timeout=timeout)
-            if resp.status_code == 200 and len(resp.content) > 0:
-                return resp
+            if is_curl:
+                resp = await session.get(url, headers=headers, timeout=timeout)
+                if resp.status_code == 200 and len(resp.content) > 0:
+                    return resp.content
+            else:
+                import aiohttp
+
+                async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
+                    if resp.status == 200:
+                        body = await resp.read()
+                        if len(body) > 0:
+                            return body
         except Exception:
             pass
         await asyncio.sleep(0.4 * (i + 1))
     return None
 
 
-async def recordLiveStream(filename, data):
-    """Download video and audio fMP4 segments simultaneously and mux into MP4."""
+def _write_to_pipe(proc, payload):
+    """Write bytes to an FFmpeg stdin pipe; return False if the pipe/process died."""
+    if not proc or proc.poll() is not None or not proc.stdin:
+        return False
+    try:
+        proc.stdin.write(payload)
+        proc.stdin.flush()
+        return True
+    except (BrokenPipeError, OSError):
+        return False
+
+
+def _close_ffmpeg_pipe(proc, label, logger):
+    """Close FFmpeg stdin gracefully and wait for flush."""
+    if not proc:
+        return
+    try:
+        if proc.stdin and not proc.stdin.closed:
+            proc.stdin.close()
+        proc.wait(timeout=15)
+    except Exception as e:
+        logger.warning(f"{label} FFmpeg close error: {e}")
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+
+
+async def _fetch_track_segments(session, playlist_url, base_url, seen, proc, headers, is_curl):
+    """
+    Fetch playlist and download any newly appeared segments in order for a single track.
+    Returns (new_segments_count, bytes_written, pipe_ok).
+    """
+    playlist_bytes = await fetch_bytes_with_retry(
+        session, playlist_url, headers=headers, retries=2, is_curl=is_curl
+    )
+    if not playlist_bytes:
+        return 0, 0, True
+
+    new_count = 0
+    written_bytes = 0
+    for line in playlist_bytes.decode("utf-8", errors="ignore").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or line in seen:
+            continue
+        seen.add(line)
+        seg_bytes = await fetch_bytes_with_retry(
+            session, f"{base_url}{line}", headers=headers, retries=3, is_curl=is_curl
+        )
+        if seg_bytes:
+            if not _write_to_pipe(proc, seg_bytes):
+                return new_count, written_bytes, False
+            new_count += 1
+            written_bytes += len(seg_bytes)
+
+    return new_count, written_bytes, True
+
+
+async def record_live_stream(filename, data, shutdown, logger):
+    """Download video and audio fMP4 segments concurrently and mux into a faststart MP4."""
     username = data["channel"]["username"]
-    directory = os.path.join(BASE_DIR, "captures", username)
+    directory = os.path.join(CAPTURES_DIR, username)
     os.makedirs(directory, exist_ok=True)
-    
+    check_disk_space(directory, logger=logger)
+
     temp_v = os.path.join(directory, f".{filename}_vtmp.mp4")
     temp_a = os.path.join(directory, f".{filename}_atmp.mp4")
     final_mp4 = os.path.join(directory, f"{filename}.mp4")
@@ -266,402 +395,282 @@ async def recordLiveStream(filename, data):
     base_playback = data["stream"]["playback_url"]
     jwt_token = data["stream"].get("jwt_token", "")
     headers = get_request_headers()
+    impersonate = getattr(config, "joystick_impersonate", "chrome120")
 
-    # Discover audio track folder from master playlist
-    audio_folder = "tracks-a2"
     if CURL_CFFI_AVAILABLE:
-        try:
-            async with CurlAsyncSession(impersonate=JOYSTICK_IMPERSONATE) as s:
-                m_url = f"{base_playback}/index.m3u8?token={jwt_token}" if jwt_token else f"{base_playback}/index.m3u8"
-                m_resp = await fetch_with_retry(s, m_url, headers=headers, retries=3)
-                if m_resp:
-                    a_match = re.search(r'URI="([^"?]+)', m_resp.text)
-                    if a_match:
-                        audio_folder = a_match.group(1).split("/")[0]
-        except Exception:
-            pass
+        session_cm = CurlAsyncSession(impersonate=impersonate)
+        is_curl = True
+    else:
+        import aiohttp
 
-    # Video URLs
-    v_base = f"{base_playback}/tracks-v1/"
-    v_playlist_url = f"{v_base}index.fmp4.m3u8?token={jwt_token}" if jwt_token else f"{v_base}index.fmp4.m3u8"
-    v_init_url = f"{v_base}init.hls.fmp4?token={jwt_token}" if jwt_token else f"{v_base}init.hls.fmp4"
+        logger.warning("curl_cffi not installed; falling back to aiohttp for Joystick capture.")
+        session_cm = aiohttp.ClientSession()
+        is_curl = False
 
-    # Audio URLs
-    a_base = f"{base_playback}/{audio_folder}/"
-    a_playlist_url = f"{a_base}index.fmp4.m3u8?token={jwt_token}" if jwt_token else f"{a_base}index.fmp4.m3u8"
-    a_init_url = f"{a_base}init.hls.fmp4?token={jwt_token}" if jwt_token else f"{a_base}init.hls.fmp4"
-
-    print(f"[recorder] Capturing Video (1080p) + Audio ({audio_folder}) to {final_mp4}", flush=True)
-
-    seen_video = set()
-    seen_audio = set()
+    seen_video = BoundedSeenSet(maxlen=2000)
+    seen_audio = BoundedSeenSet(maxlen=2000)
     consecutive_empty = 0
     total_v_bytes = 0
     total_a_bytes = 0
+    proc_v = None
+    proc_a = None
 
-    if CURL_CFFI_AVAILABLE:
-        async with CurlAsyncSession(impersonate=JOYSTICK_IMPERSONATE) as s:
-            # 1. Fetch init headers before launching FFmpeg
-            v_init = await fetch_with_retry(s, v_init_url, headers=headers, retries=5)
-            a_init = await fetch_with_retry(s, a_init_url, headers=headers, retries=5)
+    async with session_cm as s:
+        # 1. Discover best video & audio tracks from master playlist
+        master_url = f"{base_playback}/index.m3u8?token={jwt_token}" if jwt_token else f"{base_playback}/index.m3u8"
+        master_bytes = await fetch_bytes_with_retry(s, master_url, headers=headers, retries=3, is_curl=is_curl)
+        master_text = master_bytes.decode("utf-8", errors="ignore") if master_bytes else ""
+        video_folder, video_label, audio_folder = parse_master_playlist(master_text)
 
-            if not v_init:
-                print(f"[warning] Could not fetch video initialization segment (token may be expired). Aborting stream.", flush=True)
-                return None
+        v_base = f"{base_playback}/{video_folder}/"
+        v_playlist_url = f"{v_base}index.fmp4.m3u8?token={jwt_token}" if jwt_token else f"{v_base}index.fmp4.m3u8"
+        v_init_url = f"{v_base}init.hls.fmp4?token={jwt_token}" if jwt_token else f"{v_base}init.hls.fmp4"
 
-            # Launch separate FFmpeg pipes for Video and Audio with fragmented MP4
-            # (frag_keyframe+empty_moov writes initial moov header and self-contained fragments so streams are never corrupted if stopped abruptly)
-            ffmpeg_v_cmd = [
-                "ffmpeg",
-                "-i", "pipe:0",
-                "-c", "copy",
-                "-movflags", "frag_keyframe+empty_moov+default_base_moof",
-                "-loglevel", "warning",
-                "-y",
-                temp_v
-            ]
-            ffmpeg_a_cmd = [
-                "ffmpeg",
-                "-i", "pipe:0",
-                "-c", "copy",
-                "-movflags", "frag_keyframe+empty_moov+default_base_moof",
-                "-loglevel", "warning",
-                "-y",
-                temp_a
-            ]
+        a_base = f"{base_playback}/{audio_folder}/"
+        a_playlist_url = f"{a_base}index.fmp4.m3u8?token={jwt_token}" if jwt_token else f"{a_base}index.fmp4.m3u8"
+        a_init_url = f"{a_base}init.hls.fmp4?token={jwt_token}" if jwt_token else f"{a_base}init.hls.fmp4"
 
-            proc_v = subprocess.Popen(ffmpeg_v_cmd, stdin=subprocess.PIPE)
-            proc_a = subprocess.Popen(ffmpeg_a_cmd, stdin=subprocess.PIPE) if a_init else None
+        logger.info(
+            f"[recorder] Capturing Video ({video_folder}/{video_label}) + Audio ({audio_folder}) to {final_mp4}"
+        )
 
-            # Write init headers
-            proc_v.stdin.write(v_init.content)
-            proc_v.stdin.flush()
-            total_v_bytes += len(v_init.content)
+        # 2. Fetch initialization segments concurrently before launching FFmpeg
+        v_init, a_init = await asyncio.gather(
+            fetch_bytes_with_retry(s, v_init_url, headers=headers, retries=5, is_curl=is_curl),
+            fetch_bytes_with_retry(s, a_init_url, headers=headers, retries=5, is_curl=is_curl),
+        )
 
-            if proc_a and a_init:
-                proc_a.stdin.write(a_init.content)
-                proc_a.stdin.flush()
-                total_a_bytes += len(a_init.content)
+        if not v_init:
+            logger.warning(
+                "Could not fetch video initialization segment (token may be expired). Aborting stream."
+            )
+            return None
 
-            # 2. Continuous parallel segment download loop
-            while True:
-                if SHUTDOWN_REQUESTED:
-                    print("\n[info] Stop requested by user. Finishing capture and finalizing MP4...", flush=True)
+        ffmpeg_v_cmd = [
+            "ffmpeg",
+            "-hide_banner",
+            "-i", "pipe:0",
+            "-c", "copy",
+            "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+            "-loglevel", "warning",
+            "-y",
+            temp_v,
+        ]
+        ffmpeg_a_cmd = [
+            "ffmpeg",
+            "-hide_banner",
+            "-i", "pipe:0",
+            "-c", "copy",
+            "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+            "-loglevel", "warning",
+            "-y",
+            temp_a,
+        ]
+
+        proc_v = subprocess.Popen(ffmpeg_v_cmd, stdin=subprocess.PIPE)
+        proc_a = subprocess.Popen(ffmpeg_a_cmd, stdin=subprocess.PIPE) if a_init else None
+
+        if not _write_to_pipe(proc_v, v_init):
+            logger.error("Video FFmpeg pipe failed immediately after startup.")
+            _close_ffmpeg_pipe(proc_v, "Video", logger)
+            _close_ffmpeg_pipe(proc_a, "Audio", logger)
+            return None
+        total_v_bytes += len(v_init)
+
+        if proc_a and a_init:
+            if _write_to_pipe(proc_a, a_init):
+                total_a_bytes += len(a_init)
+            else:
+                logger.warning("Audio FFmpeg pipe failed on init; continuing with video only.")
+                _close_ffmpeg_pipe(proc_a, "Audio", logger)
+                proc_a = None
+
+        # 3. Concurrent video + audio segment capture loop
+        last_progress_log = 0.0
+        try:
+            while not shutdown.requested:
+                if proc_v.poll() is not None:
+                    logger.warning(f"Video FFmpeg exited unexpectedly (code {proc_v.returncode}). Finalizing captured data.")
                     break
 
                 try:
-                    new_segments_found = False
+                    tasks = [
+                        _fetch_track_segments(s, v_playlist_url, v_base, seen_video, proc_v, headers, is_curl)
+                    ]
+                    if proc_a and proc_a.poll() is None:
+                        tasks.append(
+                            _fetch_track_segments(s, a_playlist_url, a_base, seen_audio, proc_a, headers, is_curl)
+                        )
 
-                    # Fetch video segments
-                    vp_resp = await fetch_with_retry(s, v_playlist_url, headers=headers, retries=2)
-                    if vp_resp:
-                        for line in vp_resp.text.splitlines():
-                            line = line.strip()
-                            if line and not line.startswith("#") and line not in seen_video:
-                                seen_video.add(line)
-                                new_segments_found = True
-                                v_seg = await fetch_with_retry(s, f"{v_base}{line}", headers=headers, retries=3)
-                                if v_seg:
-                                    proc_v.stdin.write(v_seg.content)
-                                    proc_v.stdin.flush()
-                                    total_v_bytes += len(v_seg.content)
+                    results = await asyncio.gather(*tasks)
+                    v_new, v_bytes, v_ok = results[0]
+                    total_v_bytes += v_bytes
 
-                    # Fetch audio segments
-                    if proc_a:
-                        ap_resp = await fetch_with_retry(s, a_playlist_url, headers=headers, retries=2)
-                        if ap_resp:
-                            for line in ap_resp.text.splitlines():
-                                line = line.strip()
-                                if line and not line.startswith("#") and line not in seen_audio:
-                                    seen_audio.add(line)
-                                    a_seg = await fetch_with_retry(s, f"{a_base}{line}", headers=headers, retries=3)
-                                    if a_seg:
-                                        proc_a.stdin.write(a_seg.content)
-                                        proc_a.stdin.flush()
-                                        total_a_bytes += len(a_seg.content)
+                    a_new = 0
+                    if len(results) > 1:
+                        a_new, a_bytes, a_ok = results[1]
+                        total_a_bytes += a_bytes
+                        if not a_ok:
+                            logger.warning("Audio FFmpeg pipe closed unexpectedly; continuing with video track.")
+                            _close_ffmpeg_pipe(proc_a, "Audio", logger)
+                            proc_a = None
 
-                    if new_segments_found:
+                    if not v_ok:
+                        logger.warning("Video FFmpeg pipe broken; stopping capture and finalizing MP4.")
+                        break
+
+                    if v_new > 0 or a_new > 0:
                         consecutive_empty = 0
                         mb_total = (total_v_bytes + total_a_bytes) / (1024 * 1024)
-                        print(f"\r[recorder] Segments: {len(seen_video)} video, {len(seen_audio)} audio | Total: {mb_total:.1f} MB captured", end="", flush=True)
+                        print(
+                            f"\r[recorder] Segments: {len(seen_video)} video, {len(seen_audio)} audio | Total: {mb_total:.1f} MB captured",
+                            end="",
+                            flush=True,
+                        )
+                        now = asyncio.get_running_loop().time()
+                        if now - last_progress_log >= 60.0:
+                            last_progress_log = now
+                            logger.info(
+                                f"[recorder] Progress: {len(seen_video)} video, {len(seen_audio)} audio segments | {mb_total:.1f} MB captured"
+                            )
                     else:
                         consecutive_empty += 1
                         if consecutive_empty >= 15:
-                            print("\n[info] Stream ended (no new segments for 30s).", flush=True)
+                            print("", flush=True)
+                            logger.info("Stream ended (no new segments for 30s).")
                             break
 
-                except asyncio.CancelledError:
-                    print("\n[info] Recording cancelled by user.", flush=True)
-                    break
-                except KeyboardInterrupt:
-                    print("\n[info] Recording stopped by user.", flush=True)
+                except (KeyboardInterrupt, asyncio.CancelledError):
+                    print("", flush=True)
+                    logger.info("Recording interrupted by user.")
+                    shutdown.requested = True
                     break
                 except Exception as e:
-                    print(f"\n[warning] Segment download error: {e}", flush=True)
+                    print("", flush=True)
+                    logger.warning(f"Segment download error: {e}")
                     consecutive_empty += 1
                     if consecutive_empty >= 10:
                         break
 
-                await asyncio.sleep(2.0)
+                await sleep_interruptible(2.0, shutdown)
+        finally:
+            print("", flush=True)
+            logger.info("[recorder] Flushing FFmpeg streams...")
+            _close_ffmpeg_pipe(proc_v, "Video", logger)
+            _close_ffmpeg_pipe(proc_a, "Audio", logger)
 
-            # Finalize and flush both FFmpeg streams
-            print("\n[recorder] Flushing FFmpeg streams...", flush=True)
-            try:
-                if proc_v and proc_v.stdin:
-                    proc_v.stdin.close()
-                    proc_v.wait(timeout=15)
-            except Exception as e:
-                print(f"[warning] Video FFmpeg close error: {e}", flush=True)
-                try:
-                    proc_v.terminate()
-                except Exception:
-                    pass
-
-            if proc_a:
-                try:
-                    if proc_a.stdin:
-                        proc_a.stdin.close()
-                        proc_a.wait(timeout=15)
-                except Exception as e:
-                    print(f"[warning] Audio FFmpeg close error: {e}", flush=True)
-                    try:
-                        proc_a.terminate()
-                    except Exception:
-                        pass
-
-    # Merge Video + Audio into final MP4 with moov atom at beginning (+faststart)
-    if os.path.exists(temp_v) and os.path.exists(temp_a) and os.path.getsize(temp_a) > 0 and os.path.getsize(temp_v) > 0:
-        print(f"\n[recorder] Finalizing: Muxing video and audio into {final_mp4} with moov atom (+faststart)...", flush=True)
-        mux_cmd = [
-            "ffmpeg",
-            "-i", temp_v,
-            "-i", temp_a,
-            "-c:v", "copy",
-            "-c:a", "copy",
-            "-movflags", "+faststart",
-            "-loglevel", "warning",
-            "-y",
-            final_mp4
-        ]
-        try:
-            subprocess.run(mux_cmd, check=True)
-            if os.path.exists(final_mp4) and os.path.getsize(final_mp4) > 0:
-                print(f"[recorder] Final MP4 generated successfully: {final_mp4}", flush=True)
-                try:
-                    os.remove(temp_v)
-                    os.remove(temp_a)
-                except OSError:
-                    pass
-        except Exception as e:
-            print(f"[warning] FFmpeg mux error: {e}. Raw fragmented MP4 tracks preserved: {temp_v}, {temp_a}", flush=True)
-    elif os.path.exists(temp_v) and os.path.getsize(temp_v) > 0:
-        print(f"\n[recorder] Finalizing: Remuxing video into {final_mp4} with moov atom (+faststart)...", flush=True)
-        remux_cmd = [
-            "ffmpeg",
-            "-i", temp_v,
-            "-c", "copy",
-            "-movflags", "+faststart",
-            "-loglevel", "warning",
-            "-y",
-            final_mp4
-        ]
-        try:
-            subprocess.run(remux_cmd, check=True)
-            if os.path.exists(final_mp4) and os.path.getsize(final_mp4) > 0:
-                print(f"[recorder] Final MP4 generated successfully: {final_mp4}", flush=True)
-                try:
-                    os.remove(temp_v)
-                except OSError:
-                    pass
-        except Exception as e:
-            print(f"[warning] FFmpeg remux error: {e}. Preserving {temp_v}", flush=True)
-            if not os.path.exists(final_mp4):
-                try:
-                    os.rename(temp_v, final_mp4)
-                except Exception:
-                    pass
-
-    final_size_mb = os.path.getsize(final_mp4) / (1024 * 1024) if os.path.exists(final_mp4) else 0
-    print(f"[recorder] Recording complete: {final_mp4} ({final_size_mb:.1f} MB)", flush=True)
-    return final_mp4
+    # 4. Mux Video + Audio into final MP4 with +faststart
+    result_mp4 = await mux_tracks_to_mp4(temp_v, temp_a, final_mp4, logger=logger)
+    if not result_mp4 and os.path.exists(temp_v) and os.path.getsize(temp_v) > 0:
+        logger.warning(f"Mux failed; preserving raw video track at {temp_v}")
+    return result_mp4
 
 
-async def generateContactSheet(mp4_filename):
-    """Generate thumbnail contact sheet using mt tool."""
-    contact_sheet_filename = f"{os.path.splitext(mp4_filename)[0]}.jpg"
-    mt_candidates = [
-        os.path.join(BASE_DIR, "mt.exe"),
-        os.path.join(BASE_DIR, "mt"),
-        "mt.exe",
-        "mt"
-    ]
-    mt_exec = next((c for c in mt_candidates if os.path.exists(c)), "mt")
-
-    try:
-        command = [
-            mt_exec,
-            "--columns=4",
-            "--numcaps=24",
-            "--header-meta",
-            "--fast",
-            "--comment=Archive - Joystick.tv VODs",
-            f"--output={contact_sheet_filename}",
-            mp4_filename
-        ]
-        process = await asyncio.create_subprocess_exec(*command)
-        await process.wait()
-    except Exception as e:
-        print(f"[warning] Contact sheet generator failed: {e}")
-
-    return contact_sheet_filename
-
-
-async def uploadRecording(mp4_filename, contact_sheet_filename=None):
-    """Upload MP4 and optional thumbnail sheet to remote storage via rclone."""
-    if not rclone:
-        print("[warning] python-rclone module not available, skipping upload.")
-        return
-
-    if getattr(config.webhooks, "enabled", False):
-        webhook_url = getattr(config.webhooks, "info_webhook", None)
-        if webhook_url:
-            webhook = DiscordWebhook(url=webhook_url)
-            mp4_name = os.path.basename(mp4_filename)
-            mention = getattr(config.webhooks, "webhook_mention", "")
-
-            embed = DiscordEmbed(
-                title="Joystick.tv Stream Recording Uploaded",
-                description=f"Uploaded {mp4_name}",
-                color="03b2f8"
-            )
-            embed.set_timestamp()
-
-            if contact_sheet_filename and os.path.exists(contact_sheet_filename):
-                sheet_name = os.path.basename(contact_sheet_filename)
-                embed.description += f" with contact sheet {sheet_name}"
-                embed.set_image(url=f"attachment://{sheet_name}")
-                webhook.add_file(file=open(contact_sheet_filename, "rb"), filename=sheet_name)
-
-            webhook.content = f"{mention} Joystick.tv VOD Uploaded"
-            webhook.add_embed(embed)
-            try:
-                webhook.execute()
-                print(f"[info] Sent Discord notification for uploaded {mp4_name}")
-            except Exception as e:
-                print(f"[warning] Webhook upload notification failed: {e}")
-
-    try:
-        if contact_sheet_filename and os.path.exists(contact_sheet_filename) and getattr(config, "mt", False):
-            rclone.with_config(rcloneConfig).run_cmd(command="move", extra_args=[contact_sheet_filename, rcloneRemotePath])
-        if os.path.exists(mp4_filename):
-            rclone.with_config(rcloneConfig).run_cmd(command="move", extra_args=[mp4_filename, rcloneRemotePath])
-    except Exception as e:
-        print(f"[error] rclone upload error: {e}")
-
-
-async def sendWebhookLive(data):
-    """Send live stream announcement to Discord."""
-    webhook_url = getattr(config.webhooks, "live_webhook", None)
-    if not webhook_url:
-        return
-
-    username = data["channel"]["username"]
-    live_url = f"https://joystick.tv/u/{username}"
-    mention = getattr(config.webhooks, "webhook_mention", "")
-    content = f"{mention} **{username}** is now live on Joystick.tv!"
-
-    embed_live = DiscordEmbed(
-        title=data["stream"].get("title", f"{username} is Live!"),
-        color="03b2f8",
-        url=live_url
-    )
-    avatar = data["channel"].get("avatar_url", "")
-    if avatar:
-        embed_live.set_author(name=username, icon_url=avatar)
-        embed_live.set_thumbnail(url=avatar)
-    embed_live.set_timestamp()
-
-    webhook = DiscordWebhook(url=webhook_url)
-    webhook.content = content
-    webhook.add_embed(embed_live)
-
-    try:
-        response = webhook.execute()
-        if response.status_code == 200:
-            print(f"[info] Sent Discord live notification for {username}")
-    except Exception as e:
-        print(f"[warning] Failed to send live webhook: {e}")
-
-
-async def startRecording(data):
-    """Orchestrate recording, conversion, contact sheet, and upload for a live session."""
+async def start_recording(data, shutdown, logger):
+    """Orchestrate recording, contact sheet, and cloud upload for a live session."""
     username = data["channel"]["username"]
     current_datetime = datetime.now().strftime("%Y%m%d_%H%M%S")
     stream_id = data["stream"]["id"]
     filename = f"{username}_{current_datetime}_v{stream_id}"
 
-    # 1. Record live stream directly to MP4
-    mp4_filename = await recordLiveStream(filename, data)
+    mp4_filename = await record_live_stream(filename, data, shutdown, logger)
     if not mp4_filename or not os.path.exists(mp4_filename):
-        print(f"[info] No recording file generated for {username}")
-        await asyncio.sleep(checkTimeout)
+        logger.info(f"No recording file generated for {username}")
+        await sleep_interruptible(getattr(config, "joystick_check_timeout", 120), shutdown)
         return
 
-    # 2. Optional contact sheet
     contact_sheet_filename = None
-    if getattr(config, "mt", False) and os.path.exists(mp4_filename):
-        contact_sheet_filename = await generateContactSheet(mp4_filename)
+    if getattr(config, "mt", False):
+        contact_sheet_filename = await generate_contact_sheet(mp4_filename, "Joystick.tv", logger=logger)
 
-    # 3. Optional cloud upload
-    if getattr(config, "upload", False) and os.path.exists(mp4_filename):
-        await uploadRecording(mp4_filename, contact_sheet_filename)
+    if getattr(config, "upload", False):
+        upload_recording(
+            mp4_filename,
+            contact_sheet_filename,
+            RCLONE_CONFIG,
+            RCLONE_REMOTE_PATH,
+            "Joystick.tv",
+            logger=logger,
+        )
 
-    print(f"[info] Stream complete. Resuming online check for {username}")
-    await asyncio.sleep(checkTimeout)
+    if shutdown.requested:
+        logger.info(f"Stopping recording cycle as requested for {username}.")
+        return
+
+    logger.info(f"Stream complete. Resuming online check for {username}")
+    await sleep_interruptible(getattr(config, "joystick_check_timeout", 120), shutdown)
 
 
-async def Start():
-    """Main monitor loop."""
+async def run_monitor(username):
+    """Main Joystick.tv monitor loop for a single streamer."""
+    set_console_title(f"Joystick.tv Tracker - {username}")
+    logger = setup_logger(username, "joystick")
+    shutdown = ShutdownController(logger=logger, username=username, platform="joystick")
+    shutdown.install()
+
+    lock = StreamerLock(username, "joystick")
+    acquired, active_pid = lock.acquire()
+    if not acquired:
+        logger.warning(
+            f"Another Joystick.tv tracker for '{username}' is already running (PID {active_pid}). Exiting."
+        )
+        return
+
+    logger.info(f"Starting Joystick.tv monitor for '{username}'")
+    try:
+        while not shutdown.requested:
+            check_timeout = getattr(config, "joystick_check_timeout", 120)
+            try:
+                data = await get_channel_data(username, logger)
+
+                if data.get("success") and data.get("is_live") and data.get("stream"):
+                    if data.get("token_rejected"):
+                        logger.warning(
+                            f"{username} is ONLINE, but stream was rejected (HTTP 403 Forbidden). "
+                            f"Renew JOYSTICK_API_KEY in .env. Checking again in {check_timeout}s"
+                        )
+                        await sleep_interruptible(check_timeout, shutdown)
+                        continue
+
+                    logger.info(f"{username} is ONLINE! Starting capture...")
+                    send_discord_live(
+                        username,
+                        "Joystick.tv",
+                        f"https://joystick.tv/u/{username}",
+                        data["stream"].get("title", f"{username} is Live!"),
+                        avatar_url=data["channel"].get("avatar_url"),
+                        logger=logger,
+                    )
+                    await start_recording(data, shutdown, logger)
+                    if shutdown.requested:
+                        logger.info(f"Stop requested during recording. Exiting monitor for '{username}'.")
+                        break
+                else:
+                    status_msg = data.get("error", "offline")
+                    cookie_note = " (cookie expired, public fallback active)" if data.get("cookie_fallback") else ""
+                    logger.info(
+                        f"{username} is {status_msg}{cookie_note}, checking again in {check_timeout}s"
+                    )
+                    await sleep_interruptible(check_timeout, shutdown)
+
+            except Exception as e:
+                logger.error(f"Unexpected error in monitor loop: {e}")
+                await sleep_interruptible(check_timeout, shutdown)
+
+        logger.info(f"Monitor stopped cleanly for '{username}'.")
+    finally:
+        lock.release()
+
+
+def main():
     if len(sys.argv) < 2:
         print("[Error] Usage: python joystick-recorder.py <username>")
-        return
-
-    username = sys.argv[1]
-    print(f"[info] Starting Joystick.tv monitor for '{username}'")
-
-    while True:
-        if SHUTDOWN_REQUESTED:
-            print(f"[info] Stopping monitor loop for '{username}'.")
-            break
-
-        try:
-            data = await getChannelData(username)
-
-            if data.get("success") and data.get("is_live") and data.get("stream"):
-                if data.get("token_rejected"):
-                    print(f"[warning] {username} is ONLINE, but video stream was rejected (HTTP 403 Forbidden). Token expired or lacks permission. Renew JOYSTICK_API_KEY in .env. Checking again in {checkTimeout}s", flush=True)
-                    await asyncio.sleep(checkTimeout)
-                    continue
-                print(f"[info] {username} is ONLINE! Starting capture...")
-                if getattr(config.webhooks, "enabled", False):
-                    await sendWebhookLive(data)
-                await startRecording(data)
-                if SHUTDOWN_REQUESTED:
-                    print(f"[info] Stop requested during recording. Exiting monitor for '{username}'.")
-                    break
-            else:
-                status_msg = data.get("error", "offline")
-                cookie_note = " (cookie expired, public fallback active)" if data.get("cookie_fallback") else ""
-                print(f"[info] {username} is {status_msg}{cookie_note}, checking again in {checkTimeout}s", flush=True)
-                await asyncio.sleep(checkTimeout)
-
-        except Exception as e:
-            print(f"[error] Unexpected error in monitor loop: {e}")
-            await asyncio.sleep(checkTimeout)
+        sys.exit(1)
+    try:
+        asyncio.run(run_monitor(sys.argv[1]))
+    except (KeyboardInterrupt, SystemExit):
+        print("\n[info] Exiting monitor cleanly.")
 
 
 if __name__ == "__main__":
-    try:
-        asyncio.run(Start())
-    except (KeyboardInterrupt, SystemExit):
-        print("\n[info] Exiting monitor cleanly.")
+    main()

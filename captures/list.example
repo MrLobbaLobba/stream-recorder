@@ -1,4 +1,10 @@
-sh start.sh <username1> joystick
-sh start.sh <username2> fansly
-sh start.sh <username3> fansly
+# Streamers to track (one per line).
+# Supported formats:
+#   <username> <fansly|joystick>
+#   sh start.sh <username> <fansly|joystick>
+#   https://joystick.tv/u/<username>
+#   https://fansly.com/<username>/
 
+joystick_streamer_1 joystick
+fansly_streamer_1 fansly
+https://fansly.com/fansly_streamer_2/
